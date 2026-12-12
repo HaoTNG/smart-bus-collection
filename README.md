@@ -46,7 +46,8 @@ smartbus/
   spark/
     stream_to_console.py    simple job: read from Kafka, parse, log what was received
     bus_analytics.py        main job: cleaning, windowed analytics, quality check, dead-letter topic
-  data/                     put the dataset here (contents are not tracked by git)
+  data/
+    bus_gps_dataset.csv     Transjakarta GPS dataset (attribution and license in data/README.md)
   output/                   results and Spark logs
   checkpoints/              Spark streaming checkpoints
   logs/                     producer log
@@ -66,7 +67,7 @@ Files written during a run:
 
 ## Dataset
 
-Bus GPS data from the Transjakarta bus system in Jakarta, Indonesia, downloaded from Kaggle: [[LINK](https://www.kaggle.com/datasets/rasyidstat/transjakarta-bus-gps-data)]
+Bus GPS data from the Transjakarta bus system in Jakarta, Indonesia, downloaded from Kaggle: [[LINK](https://www.kaggle.com/datasets/rasyidstat/transjakarta-bus-gps-data)]. The dataset is included in `data/`; see [data/README.md](data/README.md) for attribution and license terms.
 
 What it contains (as loaded in this project):
 
