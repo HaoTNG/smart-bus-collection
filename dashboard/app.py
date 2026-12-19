@@ -11,22 +11,22 @@ from datetime import datetime
 import altair as alt
 import pandas as pd
 import streamlit as st
+from google.api_core.exceptions import GoogleAPIError, NotFound
+
+from data_source import load_bigquery_results, load_csv
 
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 STATS_CSV = os.path.join(DATA_DIR, "corridor_stats.csv")
 QUALITY_CSV = os.path.join(DATA_DIR, "data_quality.csv")
+BQ_PROJECT = os.environ.get("BQ_PROJECT")
+BQ_DATASET = os.environ.get("BQ_DATASET")
 
 st.set_page_config(page_title="Smart Bus Analytics", layout="wide")
 
 
-def load_csv(path, **kwargs):
-    """Return a DataFrame, or None if the file is missing, empty or unreadable."""
-    if not os.path.exists(path):
-        return None
-    try:
-        return pd.read_csv(path, **kwargs)
-    except Exception:
-        return None
+@st.cache_data(ttl=5)
+def cached_bigquery_results(project, dataset):
+    return load_bigquery_results(project, dataset)
 
 
 # ---------------- sidebar (static widgets, set once per page load) ----------------
@@ -48,9 +48,23 @@ st.caption("Transjakarta GPS data replayed through Kafka and processed by Spark 
 
 @st.fragment(run_every=run_every)
 def dashboard():
-    stats = load_csv(STATS_CSV, dtype={"corridor": str},
-                     parse_dates=["window_start", "window_end"])
-    quality = load_csv(QUALITY_CSV, parse_dates=["window_start", "window_end"])
+    updated = None
+    if BQ_DATASET:
+        if not BQ_PROJECT:
+            st.error("BQ_PROJECT must be set when BQ_DATASET is configured.")
+            return
+        try:
+            stats, quality, updated = cached_bigquery_results(BQ_PROJECT, BQ_DATASET)
+        except NotFound:
+            st.info("Waiting for Spark to create the BigQuery output tables.")
+            return
+        except GoogleAPIError as exc:
+            st.error("Could not load analytics from BigQuery: %s" % exc)
+            return
+    else:
+        stats = load_csv(STATS_CSV, dtype={"corridor": str},
+                         parse_dates=["window_start", "window_end"])
+        quality = load_csv(QUALITY_CSV, parse_dates=["window_start", "window_end"])
 
     if stats is None or stats.empty:
         st.info("Waiting for Spark results. Start the Spark job and the producer; "
@@ -70,8 +84,10 @@ def dashboard():
     # ---------------- headline numbers (always all data) ----------------
     total = int(stats["readings"].sum())
     bad = int(stats["invalid_readings"].sum())
-    gap_count = 0 if quality is None else int(quality["flagged"].sum())
-    updated = datetime.fromtimestamp(os.path.getmtime(STATS_CSV))
+    quality_available = quality is not None and not quality.empty
+    gap_count = int(quality["flagged"].sum()) if quality_available else None
+    if updated is None and not BQ_DATASET:
+        updated = datetime.fromtimestamp(os.path.getmtime(STATS_CSV))
 
     c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("Readings processed", f"{total:,}")
@@ -79,11 +95,11 @@ def dashboard():
               delta_color="off")
     c3.metric("Corridors seen", int(stats["corridor"].nunique()))
     c4.metric("Newest window starts", latest.strftime("%H:%M"))
-    c5.metric("Data-gap windows", gap_count)
+    c5.metric("Data-gap windows", "Unavailable" if gap_count is None else gap_count)
     st.caption("Data time: %s to %s | Results file last updated %s"
                % (pd.Timestamp(starts[0]).strftime("%Y-%m-%d %H:%M"),
                   pd.Timestamp(stats["window_end"].max()).strftime("%H:%M"),
-                  updated.strftime("%H:%M:%S")))
+                  "unknown" if updated is None else pd.Timestamp(updated).strftime("%H:%M:%S")))
 
     # ---------------- row 1: speed over time | slowest corridors ----------------
     left, right = st.columns(2)
@@ -143,8 +159,10 @@ def dashboard():
     with right:
         st.subheader("Readings per window (all corridors)")
         totals = base.groupby("window_start", as_index=False)["readings"].sum()
-        gap_starts = [] if quality is None else list(quality.loc[quality["flagged"] == 1,
-                                                                   "window_start"])
+        gap_starts = (
+            [] if not quality_available
+            else list(quality.loc[quality["flagged"] == 1, "window_start"])
+        )
         line = alt.Chart(totals).mark_line().encode(
             x=alt.X("window_start:T", title="Window start"),
             y=alt.Y("readings:Q", title="Readings"),
@@ -156,7 +174,9 @@ def dashboard():
 
     # ---------------- data quality ----------------
     st.subheader("Data quality")
-    if quality is None or gap_count == 0:
+    if not quality_available:
+        st.warning("Data-quality results are not available yet.")
+    elif gap_count == 0:
         st.success("No data gaps detected so far (checked once a window is complete).")
     else:
         st.warning("%d window(s) had unusually few readings compared with the recent "

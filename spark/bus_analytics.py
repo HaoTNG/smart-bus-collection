@@ -15,7 +15,7 @@ import os
 import statistics
 import sys
 from collections import defaultdict
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
@@ -41,7 +41,10 @@ def setup_logging(log_file):
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
     log = logging.getLogger("bus_analytics")
     log.setLevel(logging.INFO)
-    for handler in (logging.StreamHandler(sys.stdout), logging.FileHandler(log_file)):
+    handlers = [logging.StreamHandler(sys.stdout)]
+    if log_file != "-":
+        handlers.append(logging.FileHandler(log_file))
+    for handler in handlers:
         handler.setFormatter(fmt)
         log.addHandler(handler)
     return log
@@ -141,26 +144,51 @@ def write_quality_csv(rows, path):
 
 def main():
     p = argparse.ArgumentParser(description="Clean + aggregate bus GPS stream")
-    p.add_argument("--bootstrap", default="kafka:19092")
-    p.add_argument("--topic", default="bus-gps")
+    p.add_argument("--bootstrap", default=os.environ.get("KAFKA_BOOTSTRAP", "kafka:19092"))
+    p.add_argument("--topic", default=os.environ.get("KAFKA_TOPIC", "bus-gps"))
+    p.add_argument("--kafka-auth", choices=("none", "oauth"),
+                   default=os.environ.get("KAFKA_AUTH", "none"))
     p.add_argument("--starting-offsets", default="earliest")
     p.add_argument("--max-per-batch", type=int, default=20000)
     p.add_argument("--window", default="5 minutes", help="window length, e.g. '5 minutes'")
     p.add_argument("--watermark", default="2 minutes", help="how late data may arrive")
-    p.add_argument("--checkpoint", default="/opt/checkpoints/analytics")
+    p.add_argument("--checkpoint", default=os.environ.get(
+        "CHECKPOINT_PATH", "/opt/checkpoints/analytics"))
+    p.add_argument("--output-backend", choices=("csv", "bigquery"),
+                   default=os.environ.get("OUTPUT_BACKEND", "csv"))
+    p.add_argument("--run-id", default=os.environ.get("RUN_ID"))
+    p.add_argument("--bigquery-project", default=os.environ.get("BQ_PROJECT"))
+    p.add_argument("--bigquery-dataset", default=os.environ.get("BQ_DATASET"))
     p.add_argument("--output-csv", default="/opt/output/corridor_stats.csv")
     p.add_argument("--quality-csv", default="/opt/output/data_quality.csv")
     p.add_argument("--dead-letter-topic", default="bus-gps-invalid",
                    help="Kafka topic that receives invalid readings and unparseable messages")
-    p.add_argument("--dl-checkpoint", default="/opt/checkpoints/dead_letter")
+    p.add_argument("--dl-checkpoint", default=os.environ.get(
+        "DL_CHECKPOINT_PATH", "/opt/checkpoints/dead_letter"))
     p.add_argument("--gap-threshold", type=float, default=0.70,
                    help="flag a window whose total readings are below this fraction of the recent median")
     p.add_argument("--baseline-windows", type=int, default=6,
                    help="how many previous windows form the baseline median")
     p.add_argument("--once", action="store_true",
                    help="process everything currently in the topic, then stop")
-    p.add_argument("--log-file", default="/opt/output/spark_analytics.log")
+    p.add_argument("--log-file", default=os.environ.get(
+        "SPARK_LOG_FILE", "/opt/output/spark_analytics.log"))
     args = p.parse_args()
+
+    sink = None
+    run_started_at = datetime.now(timezone.utc)
+    if args.output_backend == "bigquery":
+        if not args.run_id:
+            p.error("--run-id or RUN_ID is required for BigQuery output")
+        if not args.bigquery_project or not args.bigquery_dataset:
+            p.error("--bigquery-project and --bigquery-dataset are required for BigQuery output")
+        if not args.checkpoint.startswith("gs://") or not args.dl_checkpoint.startswith("gs://"):
+            p.error("BigQuery output requires GCS checkpoint paths for both streaming queries")
+        from cloud.bigquery_sink import BigQuerySink
+
+        sink = BigQuerySink(args.bigquery_project, args.bigquery_dataset)
+        sink.ensure_tables()
+        sink.register_run(args.run_id, run_started_at)
 
     log = setup_logging(args.log_file)
     log.info("Settings: %s", vars(args))
@@ -170,15 +198,23 @@ def main():
     spark = (SparkSession.builder
              .appName("bus-analytics")
              .config("spark.sql.shuffle.partitions", "4")
+             .config("spark.sql.session.timeZone", "UTC")
              .getOrCreate())
     spark.sparkContext.setLogLevel("WARN")
     log.info("Spark %s started (master=%s)", spark.version, spark.sparkContext.master)
+
+    kafka_options = {}
+    if args.kafka_auth == "oauth":
+        from cloud.kafka_auth import spark_kafka_auth_options
+
+        kafka_options = spark_kafka_auth_options(args.kafka_auth)
 
     raw = (spark.readStream.format("kafka")
            .option("kafka.bootstrap.servers", args.bootstrap)
            .option("subscribe", args.topic)
            .option("startingOffsets", args.starting_offsets)
            .option("maxOffsetsPerTrigger", args.max_per_batch)
+           .options(**kafka_options)
            .load())
 
     parsed = (raw
@@ -210,11 +246,16 @@ def main():
            ))
 
     # Latest known values for every (window start, corridor).
-    stats = {}
+    stats = sink.load_stats(args.run_id) if sink else {}
 
     window_len = parse_duration(args.window)
     watermark_len = parse_duration(args.watermark)
-    flagged = set()  # window starts already reported as data gaps
+    flagged = {
+        row["window_start"] for row in evaluate_quality(
+            stats, window_len, watermark_len, args.baseline_windows,
+            args.gap_threshold
+        ) if row["flagged"]
+    }
 
     def check_quality(all_closed=False):
         rows = evaluate_quality(stats, window_len, watermark_len,
@@ -226,23 +267,38 @@ def main():
                             "median of about %d)",
                             r["window_start"], r["window_end"], r["readings"],
                             100.0 * r["ratio"], r["baseline"])
-        write_quality_csv(rows, args.quality_csv)
+        if sink:
+            sink.append_quality(args.run_id, last_batch_id[0], rows)
+        else:
+            write_quality_csv(rows, args.quality_csv)
 
+    last_batch_id = [0]
     def process_batch(batch_df, batch_id):
+        last_batch_id[0] = batch_id
         rows = batch_df.collect()  # only the groups updated in this batch
         if not rows:
             log.info("Batch %d: no updated windows", batch_id)
             return
+        batch_stats = []
         for r in rows:
-            stats[(r["window"]["start"], r["corridor"])] = {
+            record = {
+                "window_start": r["window"]["start"],
                 "window_end": r["window"]["end"],
+                "corridor": r["corridor"],
                 "readings": r["readings"],
                 "invalid_readings": r["invalid_readings"],
                 "active_buses": r["active_buses"],
                 "avg_speed": r["avg_speed"],
                 "slow_readings": r["slow_readings"],
             }
+            stats[(record["window_start"], record["corridor"])] = {
+                key: value for key, value in record.items()
+                if key not in ("window_start", "corridor")
+            }
+            batch_stats.append(record)
 
+        if sink:
+            sink.append_stats(args.run_id, batch_id, batch_stats)
         total = sum(v["readings"] for v in stats.values())
         bad = sum(v["invalid_readings"] for v in stats.values())
         log.info("Batch %d: %d groups updated | tracked groups: %d | readings=%d invalid=%d (%.2f%%)",
@@ -258,7 +314,8 @@ def main():
                  batch_id, latest,
                  [{"corridor": c, "avg_speed": round(s, 1), "buses": n} for s, c, n in slowest])
 
-        write_csv(stats, args.output_csv)
+        if not sink:
+            write_csv(stats, args.output_csv)
         check_quality()
 
     writer = (agg.writeStream
@@ -291,7 +348,8 @@ def main():
                  .format("kafka")
                  .option("kafka.bootstrap.servers", args.bootstrap)
                  .option("topic", args.dead_letter_topic)
-                 .option("checkpointLocation", args.dl_checkpoint))
+                 .option("checkpointLocation", args.dl_checkpoint)
+                 .options(**kafka_options))
     if args.once:
         dl_writer = dl_writer.trigger(availableNow=True)
     else:
@@ -315,8 +373,14 @@ def main():
             check_quality(all_closed=True)
         total = sum(v["readings"] for v in stats.values())
         bad = sum(v["invalid_readings"] for v in stats.values())
-        log.info("DONE: groups=%d readings=%d invalid=%d gap_windows=%d | results in %s, %s",
-                 len(stats), total, bad, len(flagged), args.output_csv, args.quality_csv)
+        result_location = (
+            "{}.{}.corridor_stats / {}.{}.data_quality".format(
+                args.bigquery_project, args.bigquery_dataset,
+                args.bigquery_project, args.bigquery_dataset
+            ) if sink else "{}, {}".format(args.output_csv, args.quality_csv)
+        )
+        log.info("DONE: groups=%d readings=%d invalid=%d gap_windows=%d | results in %s",
+                 len(stats), total, bad, len(flagged), result_location)
         spark.stop()
 
 

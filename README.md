@@ -2,7 +2,7 @@
 
 (Cloud Computing course assignment)
 
-This project replays real bus GPS data as a live stream. Apache Kafka collects the messages, and Apache Spark Structured Streaming cleans them and computes statistics per bus corridor in 5-minute windows. A small web dashboard shows the results live. Everything runs locally with Docker Compose.
+This project replays real bus GPS data as a live stream. Apache Kafka collects the messages, and Apache Spark Structured Streaming cleans them and computes statistics per bus corridor in 5-minute windows. A small web dashboard shows the results live. The original local setup uses Docker Compose; cloud-ready entry points target Google Cloud.
 
 ## Architecture
 
@@ -35,6 +35,52 @@ What each part does:
 - **make_charts.py**: draws charts from the results CSV.
 - **Dashboard** (`dashboard/`): a Streamlit web page in its own container. It reads `output/corridor_stats.csv` and `output/data_quality.csv` every few seconds and shows the results live. It does not talk to Kafka or Spark directly.
 
+## Google Cloud implementation
+
+The cloud adapters preserve the local CSV/Compose workflow while supporting the planned GCP demo:
+
+- **Managed Kafka** stays at three brokers. Capacity may be increased from 3 to 6 vCPUs (with 4 GiB per vCPU); the controller never changes broker count or scales down.
+- **Spark Structured Streaming on GKE** can use dynamic executor allocation, with GKE node-pool autoscaling supplying nodes. The Spark image includes the GCS connector and BigQuery client.
+- **GCS** holds the input dataset, both Spark checkpoints, and the autoscaler state. **BigQuery** stores run-scoped analytics; the dashboard can read the latest run directly.
+- **Cloud Run** can host the dashboard and the IAM-protected Kafka capacity controller. The producer image is intended for a Cloud Run Job.
+- Managed Kafka uses OAuth tokens from Application Default Credentials / Workload Identity Federation; do not put service-account keys in images or environment variables.
+
+No GCP resources are created by these files. The controller defaults to dry-run and disabled mode (`AUTOSCALER_DRY_RUN=true`, `AUTOSCALER_ENABLED=false`). Keep these defaults until the Monitoring alert, Pub/Sub push identity, state bucket, capacity limits, and IAM permissions have been verified.
+
+### Cloud runtime configuration
+
+| Component | Required settings |
+|---|---|
+| Producer Job | `KAFKA_BOOTSTRAP`, `KAFKA_AUTH=oauth`, `DATASET_PATH=gs://BUCKET/OBJECT`; may also set `--speedup` and `--limit` |
+| Spark job | `KAFKA_BOOTSTRAP`, `KAFKA_AUTH=oauth`, `OUTPUT_BACKEND=bigquery`, `BQ_PROJECT`, `BQ_DATASET`, unique `RUN_ID`, `CHECKPOINT_PATH=gs://...`, `DL_CHECKPOINT_PATH=gs://...` |
+| Dashboard | `BQ_PROJECT`, `BQ_DATASET`, and Cloud Run's `PORT` (defaults to 8080 in the image) |
+| Capacity controller | `PROJECT_ID`, `KAFKA_LOCATION`, `KAFKA_CLUSTER`, exact `KAFKA_SCALE_UP_POLICY`, `AUTOSCALER_STATE_BUCKET`; capacity defaults to 3–6 vCPUs and a 15-minute cooldown |
+
+Create the BigQuery dataset and GCS buckets before starting the jobs. Grant the runtime identities only the required bucket, BigQuery, GKE, and Managed Kafka permissions. The GKE Spark driver and executors need Workload Identity Federation; Spark's driver also needs the Kubernetes permissions to create and monitor executor pods. Configure the node pool's autoscaling bounds separately from Spark's executor bounds.
+
+For Spark, use the matching Spark 4.1.1 Kafka connector (`org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.1`) and Managed Kafka OAuth handler (`com.google.cloud.hosted.kafka:managed-kafka-auth-login-handler:1.0.7`) when submitting the job. Enable Spark dynamic allocation with shuffle tracking and set explicit minimum/maximum executor counts. A typical run uses the image built from `spark/Dockerfile`; a separate Spark submit command must supply the GKE master, image, Kubernetes service account, Kafka broker endpoint, BigQuery settings, and GCS checkpoint URIs.
+
+The capacity controller accepts only open incidents from the configured Monitoring policy. Route Monitoring notifications through Pub/Sub to the Cloud Run `/scale` endpoint, with Cloud Run IAM restricting invocation to the Pub/Sub push identity. Start in dry-run and check its logged target before enabling updates. It requests a bounded 3-to-6-vCPU capacity change; it is not broker-count autoscaling, and it does not automatically scale down.
+
+### Cloud images
+
+- `producer.Dockerfile`: producer image for a Cloud Run Job.
+- `spark/Dockerfile`: Spark 4.1.1 job image with the GCS connector; Kafka and OAuth Java packages are supplied at submission.
+- `dashboard/Dockerfile`: Cloud Run-compatible Streamlit image, while Compose retains local port 8501.
+- `cloud/Dockerfile.autoscaler`: Flask webhook image for the Cloud Run capacity controller.
+
+The Spark aggregation currently collects each micro-batch's grouped output on the driver and keeps window state in driver memory (with BigQuery restart recovery). This is suitable for the included dataset/demo, but is a driver-side throughput/state limit and should be removed before claiming unbounded horizontal scaling.
+
+### Tests
+
+Run the cloud-adapter unit tests without creating GCP resources:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+These tests use fake Google clients and verify OAuth callback behavior, BigQuery row/state handling, dashboard empty-result behavior, GCS input parsing, and autoscaler bounds/dry-run behavior. A live Kafka, Spark-on-GKE, BigQuery, or capacity-update integration test requires the corresponding cloud resources and is not run by this test suite.
+
 ## Project structure
 
 ```
@@ -46,6 +92,10 @@ smartbus/
   spark/
     stream_to_console.py    simple job: read from Kafka, parse, log what was received
     bus_analytics.py        main job: cleaning, windowed analytics, quality check, dead-letter topic
+  cloud/
+    kafka_auth.py          Managed Kafka OAuth helpers
+    bigquery_sink.py       run-scoped analytics sink and state restoration
+    kafka_autoscaler.py    bounded Cloud Run capacity controller
   data/
     bus_gps_dataset.csv     Transjakarta GPS dataset (attribution and license in data/README.md)
   output/                   results and Spark logs
@@ -109,7 +159,7 @@ Known problems and quirks:
 - Python 3 with `venv`.
 - Docker images used: `apache/kafka:3.9.0`, `apache/spark:4.1.1-python3`. 
 - Dashboard image: built from `python:3.12-slim`, Streamlit and pandas are installed inside it (versions in `dashboard/requirements.txt`).
-- Python packages: `kafka-python` (3.0.13 was used), `pandas`, `matplotlib`.
+- Python packages: see `requirements.txt` and `dashboard/requirements.txt`.
 
 ## How to run
 
@@ -120,7 +170,7 @@ Run everything from the project folder inside WSL2.
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install kafka-python pandas matplotlib
+pip install -r requirements.txt
 chmod +x reset_topic.sh
 ```
 
@@ -215,7 +265,7 @@ This stops all three containers (Kafka, Spark and the dashboard).
 
 ## Dashboard
 
-A Streamlit page that shows the pipeline results live. Open http://localhost:8501 after `docker compose up -d`. It reads the two CSV files that Spark writes into `output/`, so the Spark job needs no changes for it.
+A Streamlit page that shows the pipeline results live. Open http://localhost:8501 after `docker compose up -d`. Locally it reads the two CSV files that Spark writes into `output/`; in cloud mode it can read the latest run from BigQuery.
 
 What it shows:
 
@@ -262,7 +312,7 @@ Notes:
 - Corridor 0 is kept as its own group and its meaning is unconfirmed.
 - Kafka runs as a single broker and Spark in local mode inside one container, sized for an 8 GB laptop. It does not demonstrate a real multi-node cluster.
 - The data covers a single afternoon, so the results describe this sample only.
-- The `DeprecationWarning` messages about serializers from `kafka-python` 3.x are harmless.
+- Cloud capacity updates are bounded and scale-up only; GKE executor/node autoscaling is configured separately.
 
 ## Troubleshooting
 

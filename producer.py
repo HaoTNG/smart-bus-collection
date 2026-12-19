@@ -10,10 +10,14 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import time
+from urllib.parse import urlparse
 
 import pandas as pd
-from kafka import KafkaProducer
+from confluent_kafka import KafkaException, Producer
+
+from cloud.kafka_auth import confluent_kafka_auth_options
 
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 
@@ -49,6 +53,23 @@ def load_data(path, limit, log):
     return df
 
 
+def localize_input(path, temp_dir):
+    if not path.startswith("gs://"):
+        return path
+
+    parsed = urlparse(path)
+    if not parsed.netloc or not parsed.path.lstrip("/"):
+        raise ValueError("GCS input must use gs://BUCKET/OBJECT")
+
+    from google.cloud import storage
+
+    local_path = os.path.join(temp_dir, "bus_gps_dataset.csv")
+    storage.Client().bucket(parsed.netloc).blob(parsed.path.lstrip("/")).download_to_filename(
+        local_path
+    )
+    return local_path
+
+
 def to_records(df):
     """Convert rows to JSON-friendly dicts (timestamp as text, NaN as null)."""
     out = df.assign(gps_datetime=df["gps_datetime"].dt.strftime(TIME_FORMAT)).astype(object)
@@ -58,9 +79,12 @@ def to_records(df):
 
 def main():
     p = argparse.ArgumentParser(description="Replay bus GPS data into Kafka")
-    p.add_argument("--file", default="data/bus_gps_dataset.csv", help="path to the CSV file")
+    p.add_argument("--file", default=os.environ.get(
+        "DATASET_PATH", "data/bus_gps_dataset.csv"), help="local path or gs://bucket/object")
     p.add_argument("--topic", default="bus-gps")
-    p.add_argument("--bootstrap", default="localhost:9092")
+    p.add_argument("--bootstrap", default=os.environ.get("KAFKA_BOOTSTRAP", "localhost:9092"))
+    p.add_argument("--auth", choices=("none", "oauth"),
+                   default=os.environ.get("KAFKA_AUTH", "none"))
     p.add_argument("--speedup", type=float, default=60.0,
                    help="replay speed vs real time (60 = 60x faster, 0 = as fast as possible)")
     p.add_argument("--limit", type=int, default=0, help="only send the first N rows (0 = all)")
@@ -71,20 +95,21 @@ def main():
     log = setup_logging(args.log_file)
     log.info("Settings: %s", vars(args))
 
-    df = load_data(args.file, args.limit, log)
+    with tempfile.TemporaryDirectory(prefix="smartbus-producer-") as temp_dir:
+        local_file = localize_input(args.file, temp_dir)
+        df = load_data(local_file, args.limit, log)
     offsets = (df["gps_datetime"] - df["gps_datetime"].iloc[0]).dt.total_seconds().to_numpy()
     records = to_records(df)
 
     try:
-        producer = KafkaProducer(
-            bootstrap_servers=args.bootstrap,
-            key_serializer=lambda k: k.encode("utf-8"),
-            value_serializer=lambda v: json.dumps(v).encode("utf-8"),
-            acks="all",
-            linger_ms=20,
-            retries=5,
-        )
-    except Exception as exc:  # no broker reachable
+        producer = Producer({
+            "bootstrap.servers": args.bootstrap,
+            "acks": "all",
+            "enable.idempotence": True,
+            "linger.ms": 20,
+            **confluent_kafka_auth_options(args.auth),
+        })
+    except KafkaException as exc:
         log.error("Cannot create Kafka producer for %s. Is the container running?: %s",
                   args.bootstrap, exc)
         sys.exit(1)
@@ -92,12 +117,13 @@ def main():
 
     stats = {"sent": 0, "acked": 0, "failed": 0}
 
-    def on_success(_metadata):
-        stats["acked"] += 1
-
-    def on_error(exc):
+    def on_delivery(exc, message):
+        if exc is None:
+            stats["acked"] += 1
+            return
         stats["failed"] += 1
-        log.error("Delivery failed: %s", exc)
+        log.error("Delivery failed for %s[%d]: %s",
+                  message.topic(), message.partition(), exc)
 
     start = time.monotonic()
     last_report = start
@@ -108,8 +134,13 @@ def main():
                 if wait > 0.01:
                     time.sleep(wait)
 
-            producer.send(args.topic, key=rec["bus_code"], value=rec) \
-                .add_callback(on_success).add_errback(on_error)
+            producer.produce(
+                args.topic,
+                key=rec["bus_code"].encode("utf-8"),
+                value=json.dumps(rec).encode("utf-8"),
+                on_delivery=on_delivery,
+            )
+            producer.poll(0)
             stats["sent"] += 1
             if i < 3:
                 log.info("Sample message %d: %s", i + 1, rec)
@@ -123,8 +154,9 @@ def main():
     except KeyboardInterrupt:
         log.warning("Interrupted by user, flushing pending messages")
     finally:
-        producer.flush()
-        producer.close()
+        remaining = producer.flush(timeout=30)
+        if remaining:
+            log.error("%d message(s) remained undelivered after flush", remaining)
         elapsed = time.monotonic() - start
         log.info("DONE: sent=%d acked=%d failed=%d in %.1fs (%.0f msg/s)",
                  stats["sent"], stats["acked"], stats["failed"], elapsed,

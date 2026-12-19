@@ -1,0 +1,12 @@
+.git/
+.venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+data/
+output/
+logs/
+checkpoints/
+pptx/
+reports/
+tests/

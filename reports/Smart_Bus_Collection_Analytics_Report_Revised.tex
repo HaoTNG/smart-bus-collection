@@ -1,0 +1,535 @@
+\documentclass[11pt,a4paper]{report}
+
+\usepackage[a4paper,margin=25mm,headheight=14pt]{geometry}
+\usepackage{fontspec}
+\setmainfont{TeX Gyre Termes}
+\usepackage{microtype}
+\usepackage{setspace}
+\onehalfspacing
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,tabularx,longtable,array,multirow}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,shapes.geometric}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!45!black,
+  citecolor=blue!45!black,
+  urlcolor=blue!55!black,
+  pdftitle={Smart Bus Collection and Analytics with Apache Kafka and Spark},
+  pdfauthor={CO3141 Cloud Computing, Group 14}
+}
+\usepackage{fancyhdr}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{Smart Bus Collection and Analytics}
+\fancyhead[R]{CO3141 | Group 14}
+\fancyfoot[C]{\thepage}
+\setlength{\parindent}{1.2em}
+\setlength{\parskip}{3pt}
+\setlist{itemsep=2pt,topsep=4pt}
+\renewcommand{\arraystretch}{1.16}
+
+\definecolor{codebg}{RGB}{246,247,249}
+\lstset{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{black!20},
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false
+}
+
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcommand{\code}[1]{\texttt{\small\detokenize{#1}}}
+\newcommand{\projectrepo}{\url{https://github.com/HaoTNG/smart-bus-collection}}
+
+\begin{document}
+
+\begin{titlepage}
+\centering
+\vspace*{12mm}
+{\Large VIETNAM NATIONAL UNIVERSITY HO CHI MINH CITY\par}
+\vspace{2mm}
+{\Large HO CHI MINH CITY UNIVERSITY OF TECHNOLOGY\par}
+\vspace{2mm}
+{\large Faculty of Computer Science and Engineering\par}
+\vspace{18mm}
+{\large CO3141 -- Cloud Computing (HK261)\par}
+\vspace{10mm}
+{\Huge\bfseries Course Project Report\par}
+\vspace{10mm}
+{\LARGE\bfseries Smart Bus Collection \& Analytics\par}
+\vspace{3mm}
+{\Large with Apache Kafka and Spark\par}
+\vspace{16mm}
+\begin{tabular}{rl}
+\textbf{Advisor:} & Dr. Nguyễn Quang Hùng\\[4mm]
+\textbf{Group 14:} & Nguyễn Tấn Hiệp \quad 2211048\\
+                    & Nguyễn Trọng Hào \quad 2310854\\
+                    & Đỗ Ôn Trí Quân \quad 2212783\\
+                    & Đỗ Lê Nhật Minh \quad 2412040
+\end{tabular}
+\vfill
+{\large Ho Chi Minh City, December 2026\par}
+\end{titlepage}
+
+\pagenumbering{roman}
+\chapter*{Abstract}
+\addcontentsline{toc}{chapter}{Abstract}
+This project implements a streaming-style analytics pipeline for historical Transjakarta bus GPS observations. A Python producer removes exact duplicate rows, sorts observations by their GPS timestamps, and replays them to Apache Kafka. Apache Spark Structured Streaming parses and validates the messages, computes five-minute corridor statistics using event time, routes rejected records to a dead-letter topic, and detects unusually low reporting volumes. Spark exports two CSV snapshots consumed by an offline chart generator and a Streamlit dashboard.
+
+The full-dataset result recorded for the project contains 727,228 readings after removing 48,230 exact duplicates. The reported run produced 5,449 corridor-window groups, classified 133 readings as invalid under the project's assumed bounds, and flagged four low-volume windows. The local implementation runs Kafka, Spark, and the dashboard as Docker Compose services on one host. A later demonstration made the dashboard reachable from the public Internet through a single Debian VM on Google Cloud Platform (GCP). This is a single-machine demonstration, not a multi-node or highly available deployment. The GCP dashboard was reachable over unauthenticated HTTP; a successful page load alone does not establish that the full analytics pipeline completed successfully on that VM.
+
+The report distinguishes implemented behavior, previously recorded experiment results, observed cloud-demo facts, and proposed future work. Throughput, end-to-end latency, recovery under failure, and the GCP VM's machine type were not captured in the available project artifacts and are therefore not claimed as measured results.
+
+\noindent\textbf{Keywords:} Apache Kafka, Apache Spark Structured Streaming, GPS, Docker Compose, Streamlit, GCP, event time.
+
+\tableofcontents
+\listoftables
+\listoffigures
+\clearpage
+\pagenumbering{arabic}
+
+\chapter{Introduction}
+\section{Motivation and problem statement}
+Public transport fleets generate repeated observations of vehicle position and movement. Repeated or implausible records can distort summaries, while interruptions in reporting can make a corridor appear quieter than it is. A streaming pipeline separates collection from analysis and supports incremental processing as records arrive.
+
+This project demonstrates that processing pattern with a historical Transjakarta GPS dataset. The dataset is replayed as a stream; it is not collected directly from buses and is not a live operational feed. The goal is to implement and explain an end-to-end data path, not to make operational claims about current Jakarta traffic.
+
+\section{Objectives and scope}
+The project objectives are:
+\begin{enumerate}
+  \item ingest GPS observations into Kafka using a producer that preserves event timestamps;
+  \item validate speed and position, while retaining rejected payloads for inspection;
+  \item aggregate readings by corridor and five-minute event-time window;
+  \item flag windows whose total reporting volume is unusually low relative to recent history;
+  \item publish results for offline charts and an interactive dashboard; and
+  \item demonstrate containerized deployment locally and expose the dashboard in a GCP demo.
+\end{enumerate}
+
+The implemented scope uses one Kafka broker and Spark local mode. The cloud demonstration also uses one VM. Multi-broker Kafka, distributed Spark, production security, performance targets, and direct GPS ingestion are future work rather than implemented capabilities.
+
+\section{Contribution and evidence boundary}
+The contribution is an integrated, reproducible prototype with separate ingestion, processing, quality-monitoring, and visualization components. Evidence in this report is labelled by origin:
+\begin{itemize}
+  \item \textit{Code/configuration facts} are read from the project source and Compose configuration.
+  \item \textit{Recorded full-dataset results} are the experiment outcomes carried in the existing project report and documentation.
+  \item \textit{Cloud-demo facts} are limited to the deployment details reported by the project team and the observed external reachability of the dashboard.
+  \item \textit{Future work} describes proposals and does not imply that they have been built or tested.
+\end{itemize}
+
+\chapter{Technical Background}
+\section{Docker Compose}
+Docker packages each service with its runtime dependencies. Compose defines the services, their network, port mappings, resource caps, and bind mounts. In this project, Kafka, Spark, and Streamlit run in separate containers. The Python producer and offline chart script run on the host environment. Separate containers provide process and dependency boundaries, but do not by themselves provide host-level availability: all containers on one VM still share its CPU, memory, network, and failure domain.
+
+\section{Kafka topics, keys, and partitions}
+Kafka stores records in topics. Each partition is an ordered log and can be consumed in parallel; there is no global order across partitions. Records are retained according to broker configuration rather than removed when a consumer reads them. The producer uses \code{bus_code} as the message key, so readings for a bus normally map to the same partition under a stable partitioning configuration. The input topic has three partitions, but all are hosted by the project's single Kafka broker.
+
+\section{Structured Streaming and event time}
+Spark Structured Streaming processes newly available Kafka records in micro-batches. Event time is the original \code{gps_datetime}; processing time is when Spark handles a record. The analytics query groups records into non-overlapping five-minute event-time windows and uses a two-minute watermark to bound state and govern late-event handling. A watermark is not a promise of a fixed wall-clock response time; observed finalization depends on event-time progress and query execution.
+
+\section{Checkpoints and output semantics}
+Each Spark query has its own checkpoint directory. Checkpoints track query progress and state needed for recovery, but output recovery also depends on the sink and application logic. In the analytics query, the driver maintains an in-memory dictionary of window/corridor results and rewrites CSV files. That dictionary is not reconstructed from the checkpoint after a driver restart. The two streaming queries and the two CSV files are not committed as one atomic transaction. Consequently, this implementation does not establish end-to-end exactly-once output under failures.
+
+The Compose file does not declare a Kafka data volume. Kafka records are therefore stored in the container's writable layer; stopping a container preserves it, but removing and recreating the container can discard those records. This is acceptable for a disposable replay demo only when documented, not as durable cloud storage.
+
+\chapter{Dataset Description}
+\section{Dataset profile}
+The source is the Transjakarta Bus GPS Data dataset published by Rasyid Ridha on Kaggle \cite{dataset}. It covers Jakarta on 26 November 2019 from 14:00:00 to 17:59:59. The project includes the CSV in the repository; attribution and its CC BY-NC-SA 4.0 terms are recorded in \code{data/README.md}. The license applies to the dataset and does not determine the source-code license.
+
+\begin{table}[htbp]
+\centering
+\caption{Dataset profile reported for the input CSV}
+\begin{tabularx}{\textwidth}{Y r}
+\toprule
+\textbf{Attribute} & \textbf{Value}\\
+\midrule
+Original rows & 775,458\\
+Exact duplicate rows & 48,230\\
+Rows after exact-row deduplication & 727,228\\
+Distinct bus codes & 1,783\\
+Distinct populated trip IDs & 605\\
+Distinct corridor values & 127\\
+Observation period & 4 hours\\
+Typical sampling interval per bus & Approximately 25--35 seconds\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Schema and analytical meaning}
+\begin{table}[htbp]
+\centering
+\caption{Input fields used or preserved by the pipeline}
+\begin{tabularx}{\textwidth}{l l Y}
+\toprule
+\textbf{Field} & \textbf{Type} & \textbf{Meaning in this project}\\
+\midrule
+\code{bus_code} & String & Bus identifier; producer's Kafka key and active-bus input.\\
+\code{trip_id} & String & Trip identifier; not unique to one bus.\\
+\code{gps_datetime} & String & Original timestamp parsed as event time.\\
+\code{location} & String & Optional description; frequently empty.\\
+\code{dtd} & Double & Source value between 0 and 1; meaning undocumented.\\
+\code{corridor} & String & Corridor label, including numeric and alphanumeric values.\\
+\code{longitude}, \code{latitude} & Double & Position in degrees.\\
+\code{speed} & Double & Speed; unit is undocumented and assumed to be km/h.\\
+\code{course} & Long & Heading in degrees.\\
+\code{color} & String & Optional route color.\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Data-quality observations}
+The raw file is not sorted by timestamp. Approximately 70\% of \code{location} values and 14\% of \code{color} values are empty; 1,667 rows lack \code{trip_id}. About seven buses share a trip ID on average, so trip ID is not a suitable unique vehicle key. Outliers include speed 309 and longitude 108.33 degrees, while most observed longitudes are around 106.6--106.9 degrees.
+
+Corridor 0 accounts for approximately 14\% of readings, has lower observed speeds, and contains all rows with missing trip IDs. The interpretation that it represents idle or unassigned buses is a hypothesis; the dataset does not confirm it. The timestamp has no explicit timezone metadata in the input schema. The analysis treats it as a naive event timestamp, so comparisons across timezones require additional validation.
+
+\chapter{System Architecture and Implementation}
+\section{End-to-end data flow}
+Figure~\ref{fig:architecture} shows the implemented pipeline. Both Spark queries independently read the input topic: one updates corridor analytics and quality output, while the other routes rejected payloads to the dead-letter topic. The dashboard reads exported CSVs, not Kafka or Spark directly.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw,rounded corners,align=center,minimum height=10mm,text width=31mm,fill=blue!4},
+  smallbox/.style={draw,rounded corners,align=center,minimum height=10mm,text width=43mm,fill=green!5},
+  arrow/.style={-{Latex[length=2mm]},thick}
+]
+\node[box] (csv) at (0,0) {Historical GPS\\CSV};
+\node[box] (producer) at (4.1,0) {Python producer\\deduplicate, sort, replay};
+\node[box] (kafka) at (8.2,0) {Kafka broker\\\code{bus-gps}\\3 partitions};
+\node[box] (spark) at (8.2,-2.0) {Spark Structured Streaming\\two independent queries};
+\node[smallbox] (stats) at (4.5,-4.0) {Analytics query\\corridor statistics and quality CSV};
+\node[smallbox] (dlq) at (10.4,-4.0) {Dead-letter query\\invalid payloads to Kafka};
+\node[box] (csvout) at (4.5,-6.0) {CSV snapshots\\statistics and quality};
+\node[box] (charts) at (1.7,-8.0) {Offline charts\\read statistics CSV};
+\node[box] (dash) at (7.2,-8.0) {Streamlit dashboard\\reads both CSVs};
+\node[box] (topic) at (10.4,-6.0) {Kafka topic\\\code{bus-gps-invalid}};
+\draw[arrow] (csv)--(producer);
+\draw[arrow] (producer)--(kafka);
+\draw[arrow] (kafka)--(spark);
+\draw[arrow] (spark.south west) to[out=225,in=90] (stats.north);
+\draw[arrow] (spark.south east) to[out=315,in=90] (dlq.north);
+\draw[arrow] (stats)--(csvout);
+\draw[arrow] (csvout.south west) to[out=225,in=90] (charts.north);
+\draw[arrow] (csvout.south east) to[out=315,in=90] (dash.north);
+\draw[arrow] (dlq)--(topic);
+\end{tikzpicture}
+\caption{Implemented logical pipeline}
+\label{fig:architecture}
+\end{figure}
+
+\section{Local development deployment}
+The recorded development setup uses Windows with Ubuntu under WSL2. Docker Engine and Compose run in WSL2; producer and chart script run in the Python virtual environment. The locally recorded laptop has 8 GB RAM, with approximately 5 GB allocated to WSL2.
+
+\begin{table}[htbp]
+\centering
+\caption{Compose and Spark resource settings in the repository}
+\begin{tabularx}{\textwidth}{l l Y}
+\toprule
+\textbf{Component} & \textbf{Setting} & \textbf{Evidence / interpretation}\\
+\midrule
+Kafka & Image 3.9.0; 1 GiB container cap; 512 MiB JVM heap & One broker and KRaft controller; three input partitions.\\
+Spark & Image 4.1.1 Python; 2 GiB container cap & Job submitted in \code{local[2]} with 1 GiB driver memory and four shuffle partitions.\\
+Dashboard & Python 3.12 slim; 512 MiB cap & Streamlit 1.68.0 and pandas 3.0.6 pinned in dashboard requirements.\\
+Input / DLQ & 3 / 1 partitions & Both topics share the same single broker in the Compose configuration.\\
+Output/checkpoints & Host bind mounts & Spark writes output and checkpoints; dashboard mounts output read-only.\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The service memory caps total approximately 3.5 GiB, but they are not a measurement of actual consumption and do not state the capacity of the GCP VM. The GCP machine type and host memory were not captured in the available deployment record; cloud capacity and cost therefore cannot be reproduced from the repository alone.
+
+\section{GCP demonstration deployment}
+After the local development setup, the project was cloned from the team's GitHub repository, \projectrepo, branch \code{main}. The repository's main branch includes the dataset and its attribution note. The team reports deploying the Compose application on a Debian VM in GCP zone \code{us-central1-b} and successfully opening the dashboard from an external browser.
+
+The cloud demonstration remains a single VM: the Compose configuration still defines one Kafka broker, Spark local mode, and one dashboard service. The dashboard is published on TCP port 8501 and was exposed through a GCP ingress rule to the public Internet. The demonstrated endpoint used plain HTTP and the dashboard has no application-level login. The external IP is intentionally omitted from this report. Kafka port 9092 and Spark UI port 4040 should not be made public.
+
+External reachability proves that the web service could be reached; by itself, it does not prove that Spark processed the entire dataset on GCP or that the displayed files were generated by the cloud run. The available project artifacts do not include a verified GCP Spark log, output snapshot, VM machine type, or a cloud performance measurement. These are evidence gaps, not inferred successes.
+
+\section{Producer and Kafka ingestion}
+The producer reads the CSV with pandas, removes exact duplicate rows, parses \code{gps_datetime}, and performs a stable sort. It converts missing pandas values to JSON null and sends each row with \code{bus_code} as its key. It uses \code{acks=all}, five retries, and 20 ms linger. The callbacks count acknowledged and failed sends, and the producer flushes pending sends before exit.
+
+For speedup \(s>0\), record \(i\) is scheduled relative to the first timestamp as
+\[
+\tau_i = \frac{t_i-t_0}{s}.
+\]
+The default \(s=60\) compresses four hours of event-time span to about four minutes of ideal replay scheduling; actual duration also depends on parsing, Kafka, and host load. Setting speedup to zero disables pacing. This is a replay of recorded timestamps, not a live GPS source.
+
+\section{Validation and dead-letter processing}
+The analytics query parses JSON with an explicit schema and evaluates a reading as valid if speed and coordinates are non-null and satisfy
+\[
+0 \leq v \leq 100,\quad -6.8 \leq \phi \leq -5.9,\quad
+106.5 \leq \lambda \leq 107.2.
+\]
+The bounds approximate Jakarta and are project assumptions. Speed is assumed to be in km/h. The code does not validate every field independently: for example, missing corridor, bus code, or unparseable event time can affect aggregation differently from the speed/position validity flag.
+
+The dead-letter query independently parses the original payload, retains its Kafka key and original JSON, and attaches one or more of these reason codes:
+\begin{itemize}
+  \item \code{missing\_values};
+  \item \code{speed\_out\_of\_range}; and
+  \item \code{position\_out\_of\_area}.
+\end{itemize}
+Malformed JSON produces missing parsed fields and is directed to the dead-letter topic. For arbitrary inputs, dead-letter counts and invalid counts in window aggregation need not match, because records without usable event times may not form an aggregate row.
+
+\section{Event-time corridor aggregation}
+The analytics query groups by corridor and five-minute tumbling window with a two-minute watermark. It limits each micro-batch to 20,000 Kafka offsets, uses four shuffle partitions, and in continuous mode triggers every five seconds. In one-shot mode it uses Spark's AvailableNow trigger.
+
+For each group \(G\), the program records total readings \(N_G\), invalid readings \(B_G\), valid readings \(V_G=N_G-B_G\), slow valid readings \(S_G\), and mean valid speed \(\bar{v}_G\):
+\[
+N_G=|G|,\quad
+B_G=\sum_{i\in G}(1-I_i),\quad
+S_G=\sum_{i\in G}I_i\,\mathbf{1}(v_i<5),
+\]
+\[
+\bar{v}_G=
+\frac{\sum_{i\in G:I_i=1}v_i}{V_G}\quad\text{when }V_G>0.
+\]
+Active buses are estimated with approximate distinct counting of valid bus codes. Slow readings include vehicles that may be stopped or parked; they are not a direct congestion measure.
+
+\section{Data-gap detector}
+For each window, the detector sums readings across all corridors, including invalid observations and corridor 0. Missing internal windows between the observed range are treated as zero. After six preceding windows are available, the detector computes
+\[
+M_j=\operatorname{median}(T_{j-6},\ldots,T_{j-1}),\qquad R_j=T_j/M_j,
+\]
+and flags a window when \(M_j>0\) and \(R_j<0.70\). Initial windows without six observations and windows with a zero baseline have no usable ratio. In live mode, the implementation waits until its watermark-based cutoff; after a successful one-shot run it evaluates all windows through the latest observed window.
+
+The method identifies unusually low volume, not the cause. It cannot infer an absent leading or trailing interval without an external expected schedule, and a prolonged reduction can lower the rolling baseline and weaken later alerts.
+
+\section{CSV outputs and visualization}
+The analytics query uses update mode and \code{foreachBatch}. Updated group values are stored in a driver-local dictionary and the CSV is rewritten via a temporary file followed by atomic replacement. The quality CSV is written separately. A dashboard refresh may therefore see two files from different publication moments. Since the driver dictionary starts empty after restart and is not rebuilt from checkpointed state, checkpoints alone do not guarantee restoration of the complete historical CSV.
+
+The Streamlit dashboard rereads \code{corridor\_stats.csv} and \code{data\_quality.csv} from a read-only mount. Its default refresh is five seconds. It shows totals, invalid percentage, corridor count, latest window, speed trends, slow-reading share, window volume, and data-gap warnings. It hides the newest window from chart views by default and excludes corridor 0 from selected speed views. If the statistics file is missing it displays a waiting message. If the quality file is missing it currently uses a zero gap count; this means quality evidence is unavailable, not necessarily that no gaps exist.
+
+The offline \code{make\_charts.py} generates four PNG views: average speed for the busiest nonzero corridors, slow-reading share, the ten slowest eligible corridors over the whole period, and total readings by window. The offline ranking and dashboard's latest-window ranking use different time scopes and eligibility rules, so their rankings can differ.
+
+\chapter{Monitoring, Verification, and Reproducibility}
+\section{Reproduction workflow}
+The current repository is \projectrepo. The dataset is included at \code{data/bus\_gps\_dataset.csv}; the source page states a CC BY-NC-SA 4.0 license \cite{dataset,ccby}. A controlled run should use a known repository revision, a clean topic/checkpoint state, and archived outputs. The documented workflow is:
+\begin{enumerate}
+  \item start Compose services and verify their health;
+  \item recreate Kafka topics and remove checkpoints only when intentionally starting a fresh experiment;
+  \item replay the dataset with the producer and retain its final delivery counters;
+  \item submit the Spark analytics job, choosing one-shot or continuous mode explicitly;
+  \item record Spark logs, CSV outputs, dead-letter counts, and dashboard state; and
+  \item generate offline charts if required.
+\end{enumerate}
+Deleting topics or checkpoints discards prior progress; old CSV files should also be archived or removed before a comparison run to avoid displaying stale results.
+
+\section{Verification status}
+\begin{table}[htbp]
+\centering
+\caption{Recorded outcomes and evidence still needed}
+\begin{tabularx}{\textwidth}{Y Y Y}
+\toprule
+\textbf{Check} & \textbf{Recorded result / criterion} & \textbf{Evidence boundary}\\
+\midrule
+Deduplication & 775,458 input rows; 48,230 exact duplicates; 727,228 remain & Full-dataset result recorded in project documentation.\\
+Producer and analytics totals & 727,228 processed observations & Recorded run; preserve producer and Spark logs for a new cloud run.\\
+Invalid readings & 133 (0.0183\%) & Under the project's assumed speed/position rules.\\
+Aggregates & 5,449 corridor-window groups & Full-dataset result recorded; not a throughput benchmark.\\
+Data gaps & Four windows below threshold & Full-dataset result recorded; source cause unknown.\\
+Dashboard availability & External HTTP access to port 8501 was reported & Confirms reachability, not full analytics correctness.\\
+Throughput and latency & Not quantified & Must be measured before making capacity claims.\\
+Recovery and late events & Not evaluated in a controlled test & Must be tested before claiming fault tolerance.\\
+GCP VM capacity & Machine type and host resources not captured & Container caps are known; VM capacity is not.\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Operational observations}
+The producer logs sent, acknowledged, and failed counts. The analytics log records batches, groups, invalid counts, data-gap warnings, and final totals. The Spark UI can expose input/processing rates and batch durations while a job is active, but no retained numerical benchmark is available in the artifacts reviewed for this report.
+
+During team access setup, a separate Linux account was created for demo access. Sharing one private SSH credential between people is convenient for a short demonstration but weakens individual accountability and makes targeted revocation difficult. Future access should use individual credentials and least privilege; any credential shared for the demo should be rotated or revoked after use.
+
+\chapter{Experimental Results and Discussion}
+\section{Full-dataset summary}
+The following values are the full-dataset results recorded for this project. They are not represented as a newly measured GCP benchmark.
+\begin{table}[htbp]
+\centering
+\caption{Recorded full-dataset counts}
+\begin{tabularx}{\textwidth}{Y r Y}
+\toprule
+\textbf{Metric} & \textbf{Value} & \textbf{Basis}\\
+\midrule
+Original rows & 775,458 & Dataset profile\\
+Exact duplicates removed & 48,230 & Producer preprocessing result\\
+Processed readings & 727,228 & Recorded pipeline result\\
+Valid readings & 727,095 & Derived: processed less invalid\\
+Invalid readings & 133 & Recorded result under project rules\\
+Corridor-window groups & 5,449 & Recorded Spark result\\
+Flagged windows & 4 & Recorded quality result\\
+\bottomrule
+\end{tabularx}
+\end{table}
+The arithmetic is internally consistent: \(775{,}458-48{,}230=727{,}228\), and \(727{,}228-133=727{,}095\). Agreement of totals in this recorded run does not prove exactly-once behavior under failure.
+
+\section{Detected low-volume windows}
+\begin{table}[htbp]
+\centering
+\caption{Four windows flagged by the rolling-median detector}
+\begin{tabular}{lrr}
+\toprule
+\textbf{Window start} & \textbf{Readings} & \textbf{Share of recent median}\\
+\midrule
+15:10 & 9,605 & Approximately 62\%\\
+15:15 & 55 & Below 1\%\\
+15:20 & 9,819 & Approximately 65\%\\
+17:30 & 9,952 & Approximately 61\%\\
+\bottomrule
+\end{tabular}
+\end{table}
+Normal windows contain approximately 15,000--16,500 readings. The 15:15 window is particularly sparse. The matching end-to-end totals in the recorded run suggest the gaps are in the source sample rather than a processing loss in that run; the cause remains unknown. Speed averages in those windows should be interpreted cautiously.
+
+\section{Traffic metrics and dashboard interpretation}
+The implementation computes corridor speed and slow-reading metrics, and the dashboard displays them. The available recorded results quantify total counts and gap windows but do not provide a retained table of corridor-level means or a benchmark of traffic accuracy. Consequently, the report does not rank routes or infer congestion as a finding.
+
+Dashboard values combine two scopes: headline totals use all rows in the statistics file, while chart controls can hide the newest window or corridor 0. The newest window may still be accumulating. The dashboard's refresh period is a UI polling interval, not an end-to-end latency guarantee. A red point indicates a low-volume rule fired; it does not identify a cause.
+
+\section{Cloud demonstration interpretation}
+The team reports that the dashboard was reachable externally from the GCP deployment. This demonstrates that the web endpoint and its firewall path were available at the time of the demonstration. It is not evidence of multi-zone availability, autoscaling, secure public access, or full-dataset Spark processing on GCP. Any future cloud result should be reported with the exact commit, VM machine type, run mode, logs, output counts, and measurement method.
+
+\chapter{Assumptions, Limitations, and Risks}
+\begin{longtable}{p{0.29\textwidth}p{0.63\textwidth}}
+\caption{Limitations and their impact}\\
+\toprule
+\textbf{Limitation} & \textbf{Impact}\\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Limitation} & \textbf{Impact}\\
+\midrule
+\endhead
+Single afternoon of historical data & Findings do not establish day-to-day or seasonal patterns and do not represent a live fleet.\\
+Unknown speed unit and assumed 100 km/h upper bound & Valid observations may be incorrectly rejected; some flagged records may be genuine.\\
+Slow threshold below 5 & Includes parked and scheduled-stop vehicles; not a pure congestion measure.\\
+Corridor 0 semantics unconfirmed & Excluding or interpreting it can bias comparisons.\\
+One broker and Spark local mode & No demonstrated broker redundancy, distributed processing, or high availability.\\
+Driver-local aggregation dictionary and CSV sink & A restarted driver may not reconstruct the full historical CSV from its checkpoint.\\
+Separate analytics and dead-letter queries & They have independent progress and output; no cross-query atomicity is provided.\\
+Rolling median with fixed threshold & Prolonged gaps can lower the baseline; initial windows lack sufficient history.\\
+Timestamp timezone is unspecified & Cross-system time comparisons may be ambiguous.\\
+No retained throughput, latency, or resource benchmark & Capacity and scaling claims cannot be quantified.\\
+Public dashboard over HTTP without authentication & Anyone able to reach the endpoint can view it; traffic is not encrypted. Suitable only for a non-sensitive demo.\\
+Shared SSH private credential for demo access & Weakens individual accountability and revocation; rotate/revoke and use per-person access in future.\\
+GCP VM machine type not recorded & Host sizing, cost, and capacity cannot be independently reproduced.\\
+\bottomrule
+\end{longtable}
+
+\chapter{Cloud Computing Relevance}
+\section{What the current deployment demonstrates}
+The project separates ingestion, processing, and visualization into services. Kafka buffers producer writes; Spark consumes by offsets and maintains streaming progress in checkpoints; the dashboard reads exported results independently of Kafka. Compose provides service boundaries and explicit memory caps. The cloud demonstration shows that these services can be run on a GCP-hosted Linux VM and that the dashboard can be reached remotely.
+
+The current deployment does not demonstrate cloud elasticity or fault tolerance. All services share one VM and one zone, so VM failure stops the application. Kafka has one broker and no broker replica. Spark uses local mode. The cloud endpoint uses public HTTP without application authentication. The cloud machine type and runtime metrics were not retained, so cost/performance cannot be reproduced.
+
+\section{Security and operational posture}
+The demo's public ingress was intended for the dashboard on port 8501. For a safer configuration, the dashboard should be placed behind HTTPS and authentication or restricted to known source IPs. Kafka and Spark UI ports should remain private. SSH access should use an individual key or cloud identity per person with the minimum permissions required. Secrets and private keys must not be stored in the repository or report.
+
+For repeatable operations, the team should record the source revision, image versions, VM type, firewall rules, output snapshots, and log artifacts. The current Compose file also does not declare health checks or restart policies, so container recovery requires operator attention. Persistent checkpoint and Kafka storage should be backed up or explicitly treated as disposable for a replay demo.
+
+\chapter{Future Direction and Implementation Plan}
+Future work is staged so that complexity and cost are introduced only after requirements and measurements justify them. None of the following stages is claimed to be implemented in the current repository.
+
+\section{Stage 1: make the current demo reproducible and safer}
+\begin{itemize}
+  \item Record the GCP VM machine type, vCPU, memory, disk, region, deployed commit, and Compose service status for each demonstration.
+  \item Restrict dashboard access or add HTTPS and authentication; avoid public Kafka and Spark UI access.
+  \item Replace shared SSH credentials with per-user identity and rotate any private credential shared for the demonstration.
+  \item Add a documented start/stop/reset procedure and preserve run logs and output snapshots.
+  \item Make data-quality unavailability visible in the dashboard instead of presenting a missing quality file as a zero-gap result.
+\end{itemize}
+
+\section{Stage 2: measure and test before scaling}
+Define service objectives with stakeholders: required event rate, acceptable end-to-end latency, recovery time, data-loss tolerance, retention period, and budget. Then run repeatable load tests and capture producer rate, Spark input and processing rates, batch duration, lag, CPU, memory, disk, and dashboard response time.
+
+Exercise failure and correctness cases: restart the Spark driver from checkpoint, interrupt a broker, send malformed and late events, and verify duplicate behavior and CSV completeness. Adopt idempotent output keys or a transactional/upsert-capable sink if retries can produce duplicate results. Numerical acceptance thresholds should be selected from requirements and measured baselines rather than invented in advance.
+
+\section{Stage 3: scale the Kafka/Spark architecture if measurements require it}
+If the course or application requires retaining Kafka and Spark, a future pilot can distribute Kafka brokers across multiple zones in one region, replicate important topic partitions, and run Spark with executors on multiple workers. Checkpoints and historical output should move to durable storage, while dashboard serving should be independent of the processing host. Capacity, partition count, replication, and executor sizing must be benchmarked together.
+
+Multi-zone deployment can reduce the impact of a single machine or zone failure, but introduces higher cost, network traffic, and operational complexity. It does not protect against a region-wide outage, application defects, or incorrect input. A disaster-recovery plan would require separately designed cross-region backups or replication and tested recovery procedures.
+
+\section{Alternative managed-service direction}
+If minimizing operations is more important than retaining Kafka and Spark specifically, an alternative GCP design could use Pub/Sub for event ingestion, Dataflow for stream processing, and BigQuery or Cloud Storage for serving and history. This would be a redesign, not a direct deployment of the current code. The team should compare service fit, portability, operational ownership, course requirements, and projected cost before choosing between managed services and a self-managed Kafka/Spark cluster.
+
+\section{Decision gates}
+Progress to the next stage only when evidence supports it:
+\begin{enumerate}
+  \item Stage 1 is complete when a clean deployment can be reproduced and public access is appropriately protected.
+  \item Stage 2 is complete when load, recovery, late-event, and data-quality behavior are measured against agreed requirements.
+  \item Stage 3 is justified only if measured workload or availability requirements exceed the single-VM capacity or reliability envelope.
+\end{enumerate}
+
+\chapter{Conclusion}
+The project implements a historical-data replay pipeline using a Python producer, Kafka, Spark Structured Streaming, CSV exports, offline charts, and a Streamlit dashboard. The recorded full-dataset run processed 727,228 readings after exact-row deduplication, produced 5,449 corridor-window groups, classified 133 observations as invalid under project assumptions, and flagged four low-volume windows.
+
+The code and Compose configuration demonstrate service separation on one host, while the later GCP demonstration made the dashboard reachable remotely from a single Debian VM. This is useful for a course presentation but is not a distributed or production-grade deployment. No cloud throughput, latency, availability, recovery, or cost benchmark is claimed. The next steps are to document the actual cloud configuration, improve access security, measure behavior, test recovery, and scale only when requirements and evidence justify the added infrastructure.
+
+\begin{thebibliography}{9}
+\addcontentsline{toc}{chapter}{References}
+\bibitem{dataset}
+Rasyid Ridha, \emph{Transjakarta Bus GPS Data}, Kaggle dataset.
+\url{https://www.kaggle.com/datasets/rasyidstat/transjakarta-bus-gps-data}.
+Dataset license: CC BY-NC-SA 4.0; see \url{https://creativecommons.org/licenses/by-nc-sa/4.0/}.
+
+\bibitem{kafka}
+Apache Software Foundation, \emph{Apache Kafka Documentation}.
+\url{https://kafka.apache.org/documentation/}.
+
+\bibitem{spark}
+Apache Software Foundation, \emph{Structured Streaming Programming Guide, Spark 4.1.1}.
+\url{https://spark.apache.org/docs/4.1.1/streaming/index.html}.
+
+\bibitem{compose}
+Docker Inc., \emph{Docker Compose Documentation}.
+\url{https://docs.docker.com/compose/}.
+
+\bibitem{streamlit}
+Streamlit, \emph{st.fragment API Reference}.
+\url{https://docs.streamlit.io/develop/api-reference/execution-flow/st.fragment}.
+
+\bibitem{pandas}
+pandas, \emph{pandas.read\_csv API Reference}.
+\url{https://pandas.pydata.org/docs/reference/api/pandas.read_csv.html}.
+
+\bibitem{ccby}
+Creative Commons, \emph{Attribution-NonCommercial-ShareAlike 4.0 International}.
+\url{https://creativecommons.org/licenses/by-nc-sa/4.0/}.
+\end{thebibliography}
+
+\appendix
+\chapter{Project and Deployment Record}
+\section{Repository}
+Source repository: \projectrepo. The repository branch used for the cloud demonstration should be recorded with the exact commit hash in the final submission. The local code revision associated with the dataset-attribution update was \code{3577673}; confirm the deployed VM checked out the same revision before identifying it as the deployment commit.
+
+\section{Key paths and service boundaries}
+\begin{table}[htbp]
+\centering
+\caption{Project artifact paths}
+\begin{tabularx}{\textwidth}{l Y}
+\toprule
+\textbf{Path} & \textbf{Purpose}\\
+\midrule
+\code{producer.py} & CSV preprocessing, replay scheduling, Kafka delivery counters.\\
+\code{docker-compose.yml} & Kafka, Spark, and dashboard service configuration.\\
+\code{spark/bus\_analytics.py} & Validation, aggregation, gap detection, CSV exports, dead-letter query.\\
+\code{spark/stream\_to\_console.py} & Diagnostic Kafka-to-Spark reader.\\
+\code{dashboard/app.py} & Streamlit dashboard reading the exported CSVs.\\
+\code{make\_charts.py} & Four offline charts from corridor statistics.\\
+\code{data/bus\_gps\_dataset.csv} & Historical input dataset, subject to its stated license.\\
+\code{output/} & CSV results, logs, and generated charts.\\
+\code{checkpoints/} & Separate Spark query checkpoints.\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Facts to record for the next cloud run}
+To make a later report revision fully reproducible, preserve the following non-secret evidence: GCP VM machine type and disk size; deployed commit hash; \code{docker compose ps}; producer final counters; Spark final log line; output row counts and file timestamps; dead-letter topic offset; and a dashboard screenshot with the public IP and any personal identifiers redacted. Do not archive private keys, passwords, access tokens, or service-account credentials.
+
+\end{document}
