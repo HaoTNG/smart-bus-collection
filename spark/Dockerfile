@@ -19,6 +19,7 @@ RUN python3 -m pip install --no-cache-dir -r /tmp/requirements-cloud.txt
 WORKDIR /opt/app
 COPY spark/bus_analytics.py /opt/app/bus_analytics.py
 COPY cloud /opt/app/cloud
+RUN chown -R 185:0 /opt/app
 ENV PYTHONPATH=/opt/app
 ENV PYSPARK_PYTHON=python3
 USER 185
